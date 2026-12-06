@@ -1,0 +1,91 @@
+diff --git a/docs/impl-spec/02-data-model.md b/docs/impl-spec/02-data-model.md
+index cf5a331..ab70643 100644
+--- a/docs/impl-spec/02-data-model.md
++++ b/docs/impl-spec/02-data-model.md
+@@ -81,9 +81,10 @@ CREATE INDEX ix_posts_body_trgm  ON posts USING gin (body_text gin_trgm_ops);
+ | users.ts | `createUser(db, {email, displayName, passwordHash, role?})`, `findUserByEmail(db, email)`(password_hash 포함), `findUserById`, `listUsers(db, {q, page, size})` → `{items, total}`, `updateUser(db, id, {role?, status?})`, `countActiveAdmins(db)`, `lockActiveAdmins(client)`(활성 관리자 행을 `FOR UPDATE`로 잠근다 — 트랜잭션 안에서만) |
+ | sessions.ts | `createSession(db, userId, tokenHash, expiresAt)`, `findSession(db, tokenHash)`(만료 제외, 사용자 조인), `deleteSession`, `deleteSessionsOfUser(db, userId)`, `deleteExpiredSessions(db)` |
+ | categories.ts | `listCategories`, `findCategory(db, id)`, `createCategory`, `updateCategory`, `reorderSiblings(db, parentId, orderedIds)`, `deleteCategory`, `countChildren`, `countPosts`(삭제 글 포함), `childIds` |
+-| posts.ts | `createPost`, `findPost(db, id)`(삭제 제외, 카테고리·작성자 조인), `updatePost`, `recategorizePost`, `softDeletePost`, `searchPosts(db, params)` → `{items, total}`, `movePosts(db, fromId, toId)` → 옮긴 수 |
++| posts.ts | `createPost`, `findPost(db, id)`(삭제 제외, 카테고리·작성자 조인), `findPostForUpdate(client, id)`(`findPost`와 같은 결과, 글 행만 `FOR UPDATE OF p`로 잠근다 — 트랜잭션 안에서만), `updatePost`, `recategorizePost`, `softDeletePost`, `searchPosts(db, params)` → `{items, total}`, `movePosts(db, fromId, toId)` → 옮긴 수 |
+ 
+-`reorderSiblings`, `movePosts`, 역할·상태 변경(`lockActiveAdmins` → 수 판정 → `updateUser`, 비활성화면 `deleteSessionsOfUser`까지), 회원가입(`createUser` + `createSession`)은
++`reorderSiblings`, `movePosts`, 역할·상태 변경(`lockActiveAdmins` → 수 판정 → `updateUser`, 비활성화면 `deleteSessionsOfUser`까지), 회원가입(`createUser` + `createSession`),
++글 변경 세 가지(수정·삭제·재분류: `findPostForUpdate` → 권한 판정 → 저장, 03-api §5)는
+ 라우트에서 `withTx`로 묶어 호출한다.
+ 
+ ## 6. 시드 (`db/seed.ts`, 여러 번 실행해도 결과가 같다)
+diff --git a/docs/impl-spec/03-api.md b/docs/impl-spec/03-api.md
+index 0a624d0..6c00ded 100644
+--- a/docs/impl-spec/03-api.md
++++ b/docs/impl-spec/03-api.md
+@@ -47,6 +47,9 @@ type PostDetail = Omit<PostSummary, 'excerpt'> & { bodyMd: string
+   창은 판정 시점에서 거슬러 세는 rolling 창이다(첫 실패에서 시작하는 고정 창이 아니다 — 고정 창은 창 경계에 걸친 5번을 놓치고 거부 기간이 15분보다 짧아진다).
+   **성공해도 실패 기록을 지우지 않는다**(요구사항은 15분 안의 실패 횟수만 센다 — 사이에 성공이 있어도 5번이면 거부한다). 거부된 시도(429)는 실패로 세지 않는다.
+   30분보다 오래된 실패 시각은 버려도 된다.
++  **같은 키의 로그인은 한 번에 하나씩 처리한다**(2026-10-25 정정): 거부 판정 → 사용자 조회 → 비밀번호 대조 → 실패 기록을 키 단위 직렬화 안에서 한다
++  (`rateLimit.ts`의 `withKey(key, fn)` — 키마다 Promise 사슬, 사슬이 비면 키를 지운다). 판정과 기록 사이에 조회·대조를 기다리므로, 직렬화하지 않으면
++  동시에 보낸 시도들이 함께 판정을 통과해 5번을 넘어 비밀번호를 대조한다. 다른 키의 로그인은 서로 기다리지 않는다.
+ 
+ ## 4. 카테고리 `routes/categories.ts`, `routes/admin.ts`
+ | 메서드 경로 | 권한 | 요청 | 성공 | 실패 |
+@@ -71,6 +74,10 @@ type PostDetail = Omit<PostSummary, 'excerpt'> & { bodyMd: string
+ - 제목과 본문은 `trim()` 후 길이를 검사한다(FR-POST-07). `bodyMd`가 바뀌면 `body_text = toPlainText(bodyMd)`도 바꾼다.
+ - `PATCH /api/posts/:id`: 소유자가 아니면 403. 그다음 **수정 후 카테고리**(`categoryId ?? 현재`)에 `canWriteCategory`가 거짓이면 403(FR-PERM-05).
+ - `toPlainText` (`lib/markdown.ts`): `remove-markdown`으로 기호를 지우고 연속 공백을 하나로 줄인다.
++- **글 변경은 잠근 뒤 판정하고 저장한다**(2026-10-25 정정): `PATCH /api/posts/:id`, `DELETE /api/posts/:id`, `PATCH /api/admin/posts/:id/category`는
++  `withTx` 안에서 `findPostForUpdate`(글 행을 `FOR UPDATE OF p`로 잠그고 삭제 글은 제외)로 읽은 뒤 권한을 판정하고 저장한다. 저장 문
++  (`updatePost`·`recategorizePost`·`softDeletePost`)의 조건에도 `deleted_at IS NULL`을 넣는다. 잠금을 기다린 요청이 삭제된 글을 만나면 404다.
++  잠그지 않으면 수정과 삭제가 동시에 올 때 삭제된 글이 바뀌고, 같은 글을 동시에 두 번 지우면 둘 다 204가 된다(FR-POST-06).
+ 
+ ## 6. 검색 — `GET /api/posts` (`lib/search.ts` 순수 함수 + `repositories/posts.ts searchPosts`)
+ | 파라미터 | 값 | 기본 |
+diff --git a/docs/impl-spec/05-plan.md b/docs/impl-spec/05-plan.md
+index e0dc6c1..5ea7dbb 100644
+--- a/docs/impl-spec/05-plan.md
++++ b/docs/impl-spec/05-plan.md
+@@ -7,13 +7,13 @@
+ ## 1. `docs/WBS-impl.md` 양식 (I-1.1에서 만든다)
+ ```markdown
+ # 게시판 구현 WBS (설계: docs/impl-spec/)
+-- 진척률: 0 / 15 (0%)
++- 진척률: 0 / 16 (0%)
+ - 최종 갱신: YYYY-MM-DD
+ 
+ | WBS | 작업 | 관련 요구사항 | 상태 | 시작일 | 완료일 | 검증 결과 | 비고 |
+ |---|---|---|---|---|---|---|---|
+ | I-1.1 | 서버 뼈대 | NFR-OPS-01 | 대기 | | | | |
+-| … (§2의 15개 작업을 같은 순서로. I-2.5는 I-2.2 바로 뒤) |
++| … (§2의 16개 작업을 같은 순서로. I-2.5는 I-2.2 바로 뒤, I-4.1은 맨 뒤) |
+ 
+ ## 작업 로그
+ | 날짜 | WBS | 한 일 | 커밋 |
+@@ -144,8 +144,22 @@
+   `docs/coverage.md`(요구사항 ID | 구현 위치 | 테스트 이름 또는 수동 점검 항목 | 충족 여부), 그리고 `docs/DONE.md`(한 일, 테스트 결과, 남은 문제).
+ - 완료 조건: `npm run typecheck`, `npm test`, `npm run test:e2e`, `bash scripts/smoke.sh`(운영 모드 서버 실행 중) 통과. `docs/coverage.md`에 요구사항 ID가 모두 있다.
+ 
++### I-4 정정 (1차 완료 뒤)
++#### I-4.1 동시 요청 결함 정정 (2026-10-25 추가, §3)
++- 읽을 파일: 이 파일 §3, 03-api.md §3의 시도 제한·§5, 02-data-model.md §5의 posts 행과 표 아래 문단
++- 할 일: `lib/rateLimit.ts`에 키 단위 직렬화 `withKey(key, fn)`를 두고, `routes/auth.ts` 로그인의 거부 판정부터 실패 기록까지를 그 안에서 한다.
++  `repositories/posts.ts`에 `findPostForUpdate`를 더하고 `updatePost`·`recategorizePost`·`softDeletePost`의 조건에 `deleted_at IS NULL`을 넣는다.
++  `routes/posts.ts`(수정·삭제)와 `routes/admin.ts`(재분류)는 `withTx` 안에서 잠근 뒤 판정·저장한다.
++  그다음 `docs/DONE.md`를 새로 쓴다. 1차 완료 보고는 `docs/DONE-round1.md`로 옮겨 두었다 — 그것을 가리키고 이번 정정과 테스트 결과를 적는다.
++  `docs/coverage.md`의 FR-AUTH-05·FR-POST-06·FR-PERM-04 행에 새 테스트 이름을 더한다.
++- 테스트(서버, 실제 HTTP 요청을 `Promise.all`로 동시에): FR-AUTH-05 실패 4번 뒤 틀린 비밀번호 20개를 동시에 보내면 401 하나와 429 열아홉이고, 그 뒤 맞는 비밀번호도 429 /
++  FR-AUTH-05 다른 이메일의 로그인은 그 동안에도 200 / FR-POST-06 같은 글을 동시에 두 번 지우면 204 하나와 404 하나이고 `deleted_at`이 바뀌지 않는다(20번 반복) /
++  FR-POST-06 수정과 삭제를 동시에 보내도 500이 없고, 수정이 404이면 제목이 그대로다(20번 반복) /
++  FR-POST-06 저장소 단위: 삭제한 글에 `updatePost`·`recategorizePost`는 null, `softDeletePost`는 false이고 행이 바뀌지 않는다.
++- 완료 조건: `npm run typecheck`, `npm test`, `npm run test:e2e`, `bash scripts/smoke.sh`(운영 모드 서버 실행 중) 통과. 끝나고 4000·5173 포트에 남은 서버가 없다. `docs/DONE.md`가 있다.
++
+ ## 3. 기술서 정정 기록
+-구현이 시작된 뒤 고친 곳이다. 이미 끝난 작업의 코드는 I-1.8에서 고친다.
++구현이 시작된 뒤 고친 곳이다. 이미 끝난 작업의 코드는 I-1.8에서 고친다(1차 완료 뒤의 정정은 I-4.1).
+ 
+ | 날짜 | 고친 곳 | 무엇 | 왜 | 반영 작업 |
+ |---|---|---|---|---|
+@@ -154,3 +168,4 @@
+ | 2026-10-25 | 03-api.md §7, 02-data-model.md §5 | 역할·상태 변경에서 활성 관리자 행을 `FOR UPDATE`로 잠근 뒤 수를 판정한다 | 잠금 없이 세면 동시 강등으로 활성 관리자가 0명이 된다(FR-ADM-04) | I-1.7 또는 I-1.8 |
+ | 2026-10-25 | 02-data-model.md §6 | 시드가 ADMIN 값에 가입 규칙을 적용한다 | 시드로 8자 미만 비밀번호의 관리자를 만들 수 있었다(FR-AUTH-01 규칙, FR-ADM-05) | I-1.8 |
+ | 2026-10-25 | 00-overview.md §2·§3·§5·§6·§8, 이 파일 I-2.3·I-2.4·I-2.5·I-3.2 | 화면 e2e(Playwright 1.63.0) 도입, 화면 작업 완료 조건에 e2e 통과 | 화면 작업에 판정 장치가 없어 manual-test 항목이 "미확인"으로 쌓였다(I-2.1만 20여 개). 대부분은 문구·DOM·URL·뷰포트로 판정할 수 있다 | I-2.5, I-2.3, I-2.4, I-3.2 |
++| 2026-10-25 | 03-api.md §3 시도 제한·§5, 02-data-model.md §5, 이 파일 I-4.1 | 같은 키의 로그인을 키 단위로 직렬화한다. 글 수정·삭제·재분류는 글 행을 잠근 뒤 판정·저장하고, 저장 문에 `deleted_at IS NULL`을 넣는다 | 1차 완료 코드(e31127a)에서 실행으로 확인한 결함: 실패 4번 뒤 동시 20개가 모두 비밀번호 대조까지 갔다(FR-AUTH-05). 수정·삭제 동시 200번 중 112번 삭제된 글이 바뀌었고, 동시 두 번 삭제는 200번 모두 둘 다 204였다(FR-POST-06) | I-4.1 |

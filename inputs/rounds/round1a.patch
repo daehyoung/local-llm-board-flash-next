@@ -1,0 +1,142 @@
+diff --git a/docs/impl-spec/02-data-model.md b/docs/impl-spec/02-data-model.md
+index 799b82a..cf5a331 100644
+--- a/docs/impl-spec/02-data-model.md
++++ b/docs/impl-spec/02-data-model.md
+@@ -78,17 +78,19 @@ CREATE INDEX ix_posts_body_trgm  ON posts USING gin (body_text gin_trgm_ops);
+ ## 5. 저장소 함수 (`server/src/repositories/`, 모두 async, 반환값은 camelCase 객체)
+ | 파일 | 함수 |
+ |---|---|
+-| users.ts | `createUser(db, {email, displayName, passwordHash, role?})`, `findUserByEmail(db, email)`(password_hash 포함), `findUserById`, `listUsers(db, {q, page, size})` → `{items, total}`, `updateUser(db, id, {role?, status?})`, `countActiveAdmins(db)` |
++| users.ts | `createUser(db, {email, displayName, passwordHash, role?})`, `findUserByEmail(db, email)`(password_hash 포함), `findUserById`, `listUsers(db, {q, page, size})` → `{items, total}`, `updateUser(db, id, {role?, status?})`, `countActiveAdmins(db)`, `lockActiveAdmins(client)`(활성 관리자 행을 `FOR UPDATE`로 잠근다 — 트랜잭션 안에서만) |
+ | sessions.ts | `createSession(db, userId, tokenHash, expiresAt)`, `findSession(db, tokenHash)`(만료 제외, 사용자 조인), `deleteSession`, `deleteSessionsOfUser(db, userId)`, `deleteExpiredSessions(db)` |
+ | categories.ts | `listCategories`, `findCategory(db, id)`, `createCategory`, `updateCategory`, `reorderSiblings(db, parentId, orderedIds)`, `deleteCategory`, `countChildren`, `countPosts`(삭제 글 포함), `childIds` |
+ | posts.ts | `createPost`, `findPost(db, id)`(삭제 제외, 카테고리·작성자 조인), `updatePost`, `recategorizePost`, `softDeletePost`, `searchPosts(db, params)` → `{items, total}`, `movePosts(db, fromId, toId)` → 옮긴 수 |
+ 
+-`reorderSiblings`, `movePosts`, 계정 비활성화(`updateUser` + `deleteSessionsOfUser`), 회원가입(`createUser` + `createSession`)은
++`reorderSiblings`, `movePosts`, 역할·상태 변경(`lockActiveAdmins` → 수 판정 → `updateUser`, 비활성화면 `deleteSessionsOfUser`까지), 회원가입(`createUser` + `createSession`)은
+ 라우트에서 `withTx`로 묶어 호출한다.
+ 
+ ## 6. 시드 (`db/seed.ts`, 여러 번 실행해도 결과가 같다)
+ 1. 활성 관리자가 없으면 `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME`(기본 `관리자`)으로 관리자를 만든다(FR-ADM-05).
+    환경 변수가 없으면 "ADMIN_EMAIL과 ADMIN_PASSWORD를 server/.env에 설정하세요"를 출력하고 종료 코드 1로 끝낸다.
++   값은 **가입과 같은 규칙**으로 검사한다(이메일 형식, 비밀번호 8~128자, 표시 이름 2~30자). 틀리면 항목 이름과 이유를 출력하고 종료 코드 1로 끝낸다.
++   비밀번호 값은 어디에도 출력하지 않는다.
+ 2. 카테고리가 하나도 없으면 다음을 만든다(FR-CAT-07).
+ 
+ | 이름 | 상위 | 쓰기 권한 | 순서 |
+diff --git a/docs/impl-spec/03-api.md b/docs/impl-spec/03-api.md
+index 5f6d4ef..0a624d0 100644
+--- a/docs/impl-spec/03-api.md
++++ b/docs/impl-spec/03-api.md
+@@ -42,8 +42,11 @@ type PostDetail = Omit<PostSummary, 'excerpt'> & { bodyMd: string
+ - 세션(`lib/session.ts`, NFR-SEC-02): 토큰 `crypto.randomBytes(32).toString('base64url')`, DB에는 SHA-256 hex, 만료 `SESSION_TTL_DAYS`(FR-AUTH-04).
+   쿠키 `sid`: `httpOnly`, `sameSite: 'lax'`, `secure: NODE_ENV === 'production'`, `path: '/'`, `maxAge`.
+ - 로그인에 성공하면 `deleteExpiredSessions`를 호출한다.
+-- 시도 제한(`lib/rateLimit.ts`, 메모리 Map, `createApp`마다 새로 만든다): 키 `ip + ':' + email(소문자)`. 15분 창 안의 실패 횟수를 센다.
+-  5회가 차면 그때부터 15분 동안 그 키의 로그인은 비밀번호가 맞아도 429. 성공하면 키를 지운다.
++- 시도 제한(`lib/rateLimit.ts`, 메모리 Map, `createApp`마다 새로 만든다): 키 `ip + ':' + email(소문자)`. 키마다 **실패 시각 목록**을 둔다.
++  실패를 기록할 때, 그 시각에서 거슬러 15분 안의 실패가 5번이 되면 **그 시각부터 15분 동안** 그 키의 로그인은 비밀번호가 맞아도 429다.
++  창은 판정 시점에서 거슬러 세는 rolling 창이다(첫 실패에서 시작하는 고정 창이 아니다 — 고정 창은 창 경계에 걸친 5번을 놓치고 거부 기간이 15분보다 짧아진다).
++  **성공해도 실패 기록을 지우지 않는다**(요구사항은 15분 안의 실패 횟수만 센다 — 사이에 성공이 있어도 5번이면 거부한다). 거부된 시도(429)는 실패로 세지 않는다.
++  30분보다 오래된 실패 시각은 버려도 된다.
+ 
+ ## 4. 카테고리 `routes/categories.ts`, `routes/admin.ts`
+ | 메서드 경로 | 권한 | 요청 | 성공 | 실패 |
+@@ -80,7 +83,7 @@ type PostDetail = Omit<PostSummary, 'excerpt'> & { bodyMd: string
+ | `page`, `size` | §1 | 1, 20 |
+ 
+ `lib/search.ts`의 `buildSearch(params, childIds)`가 WHERE 조각·값 배열·ORDER BY를 만든다. 값은 모두 `$n` 파라미터다.
+-1. `q`를 trim하고 공백으로 나눠 단어 목록을 만든다(최대 5개, 나머지는 버린다). 모든 단어는 AND로 묶는다(FR-SRCH-02).
++1. `q`를 trim하고 공백으로 나눠 단어 목록을 만든다. **단어 수를 자르지 않는다**(`q`가 100자 이하라 단어 수도 그 안이다. 일부만 쓰면 FR-SRCH-02 "모두 들어 있는 글만"을 어긴다). 모든 단어는 AND로 묶는다(FR-SRCH-02).
+ 2. LIKE 패턴: 단어의 `\`, `%`, `_` 앞에 `\`를 붙이고 `%단어%`로 감싼다. 조건은 `ILIKE $n ESCAPE '\'`.
+    이렇게 하면 `"`, `*`, `(`, `%`, `_`가 든 검색어도 그 문자 그대로 찾는다(FR-SRCH-08).
+ 3. `field=all`: 단어마다 `(p.title ILIKE $n ESCAPE '\' OR p.body_text ILIKE $n ESCAPE '\')`.
+@@ -104,6 +107,8 @@ type PostDetail = Omit<PostSummary, 'excerpt'> & { bodyMd: string
+ 
+ - 409: 바꾼 결과 활성 관리자가 0명이 되는 경우, 자기 자신을 `disabled`로 바꾸는 경우(FR-ADM-04).
+ - `status`를 `disabled`로 바꾸면 같은 트랜잭션에서 `deleteSessionsOfUser(id)`를 호출한다(FR-ADM-03).
++- 역할·상태 변경은 `withTx` 안에서 한다. **먼저 `lockActiveAdmins`로 활성 관리자 행을 `FOR UPDATE`로 잠근 뒤** 바꾼 결과의 활성 관리자 수를 판정한다.
++  잠그지 않고 세면, 두 관리자가 동시에 서로를 강등할 때 둘 다 통과해 활성 관리자가 0명이 된다. 잠그면 뒤 요청이 기다렸다가 409가 된다.
+ 
+ ## 8. 운영 모드 정적 파일 (`NODE_ENV=production`)
+ `express.static(client/dist)`를 등록하고, 그 뒤에 `/api`로 시작하지 않는 GET 요청에 `index.html`을 보내는 미들웨어를 둔다.
+diff --git a/docs/impl-spec/05-plan.md b/docs/impl-spec/05-plan.md
+index 4c6313a..4b9ce7e 100644
+--- a/docs/impl-spec/05-plan.md
++++ b/docs/impl-spec/05-plan.md
+@@ -7,13 +7,13 @@
+ ## 1. `docs/WBS-impl.md` 양식 (I-1.1에서 만든다)
+ ```markdown
+ # 게시판 구현 WBS (설계: docs/impl-spec/)
+-- 진척률: 0 / 13 (0%)
++- 진척률: 0 / 14 (0%)
+ - 최종 갱신: YYYY-MM-DD
+ 
+ | WBS | 작업 | 관련 요구사항 | 상태 | 시작일 | 완료일 | 검증 결과 | 비고 |
+ |---|---|---|---|---|---|---|---|
+ | I-1.1 | 서버 뼈대 | NFR-OPS-01 | 대기 | | | | |
+-| … (§2의 13개 작업을 같은 순서로) |
++| … (§2의 14개 작업을 같은 순서로) |
+ 
+ ## 작업 로그
+ | 날짜 | WBS | 한 일 | 커밋 |
+@@ -38,7 +38,8 @@
+ - 읽을 파일: 02-data-model.md 전체, 00-overview.md §7
+ - 할 일: `db/tx.ts`, `db/migrate.ts`, `db/migrations/001_init.sql`, `db/seed.ts`, `test/helpers.ts`(`createTestContext()`), `test/db.test.ts`.
+ - 테스트: 마이그레이션을 두 번 적용해도 오류 없음 / `pg_trgm` 확장이 있음 / `ILIKE '%서버%'`(2글자)와 `ILIKE '%데이터%'`(3글자)로 글을 찾음 /
+-  대소문자만 다른 이메일 INSERT가 unique 위반 / 최상위 카테고리 이름 중복 INSERT가 unique 위반 / 시드 두 번 실행 후 카테고리 5개·관리자 1명(FR-CAT-07, FR-ADM-05).
++  대소문자만 다른 이메일 INSERT가 unique 위반 / 최상위 카테고리 이름 중복 INSERT가 unique 위반 / 시드 두 번 실행 후 카테고리 5개·관리자 1명(FR-CAT-07, FR-ADM-05) /
++  `ADMIN_PASSWORD`가 7자면 시드가 종료 코드 1이고 출력에 비밀번호 값이 없다(FR-ADM-05).
+ - 완료 조건: typecheck, test 통과. `server/.env`에 `ADMIN_EMAIL`·`ADMIN_PASSWORD`를 넣고 `npm run migrate && npm run seed` 성공(개발 DB `board`). `.env`는 커밋하지 않는다.
+ 
+ #### I-1.3 인증
+@@ -46,6 +47,8 @@
+ - 할 일: `lib/password.ts`, `lib/session.ts`, `lib/rateLimit.ts`, `middleware/auth.ts`, `middleware/origin.ts`, `repositories/users.ts`, `repositories/sessions.ts`, `routes/auth.ts`.
+ - 테스트(`test/auth.test.ts`, supertest `agent` + `Origin` 헤더): FR-AUTH-01 가입 201·쿠키·바로 로그인 / 이메일 중복 409(대소문자 무시) / 비밀번호 7자·표시 이름 1자 400(`details`) /
+   FR-AUTH-02 로그인 성공 / 이메일 없음과 비밀번호 틀림의 메시지가 같다 / 비활성 계정 403 / FR-AUTH-05 5회 실패 후 맞는 비밀번호도 429 /
++  FR-AUTH-05 `rateLimit` 단위 테스트(시각을 넣어서): 0·14·16·17·18·19분 실패 → 19분 직후 429(rolling 창) / 0·1·2·3·14분 실패 → 28분에도 429(거부는 5번째 실패부터 15분) /
++  실패 4번 → 성공 → 실패 1번 → 429(성공이 기록을 지우지 않는다) /
+   FR-AUTH-04 `/me` 로그인 전 401·후 200 / FR-AUTH-03 로그아웃 후 `/me` 401 / NFR-SEC-03 Origin 없음·다름 403 /
+   NFR-SEC-01 `password_hash`에 원문이 없다 / NFR-SEC-02 쿠키가 HttpOnly, DB의 세션 id가 쿠키 값과 다르다.
+ - 완료 조건: typecheck, test 통과.
+@@ -70,6 +73,7 @@
+ - 읽을 파일: 03-api.md §6, 02-data-model.md §3의 posts 부분
+ - 할 일: `lib/search.ts`(`buildSearch`, `makeExcerpt`), `searchPosts`, `GET /api/posts` 쿼리 검증.
+ - 테스트(`test/search.test.ts`): FR-SRCH-02 3글자 이상 단어 / 2글자 "서버" / 단어 일부("데이터"로 "데이터베이스") / 두 단어 AND /
++  FR-SRCH-02 여섯 단어 검색에서 여섯 번째 단어가 없는 글은 나오지 않는다 /
+   FR-SRCH-01 `field=title`·`author` / FR-POST-01 최상위 카테고리에 하위 포함 / FR-SRCH-04 기간 경계(KST 자정 전후) / 삭제 글 제외 /
+   FR-SRCH-08 `"`, `*`, `(`가 든 검색어 200 · `%`, `_` 검색이 전체를 찾지 않음 / FR-SRCH-03 Markdown 기호로는 찾지 않음 /
+   FR-SRCH-05 `relevance`에서 제목 일치 글이 먼저 / `total`과 페이지 / FR-SRCH-06 발췌에 검색어 포함 /
+@@ -80,9 +84,18 @@
+ - 읽을 파일: 03-api.md §7, `docs/requirements.md` §4
+ - 할 일: `routes/admin.ts`(사용자 부분), `repositories/users.ts` 보강.
+ - 테스트(`test/admin.test.ts`): 회원 접근 403 / FR-ADM-01 검색 / FR-ADM-02 역할 변경이 다음 요청부터 적용 / FR-ADM-04 마지막 활성 관리자 강등 409·자기 자신 비활성화 409 /
++  FR-ADM-04 활성 관리자 둘이 동시에(`Promise.all`) 서로를 강등하면 하나만 200이고 하나는 409, 활성 관리자가 1명 남는다 /
+   FR-ADM-03 비활성화하면 그 사용자의 기존 쿠키로 `/me` 401, 글은 그대로 / 다시 활성화하면 로그인 가능.
+ - 완료 조건: typecheck, test 통과.
+ 
++#### I-1.8 기술서 정정 반영 (2026-10-25 정정, §3)
++- 읽을 파일: 이 파일 §3, 03-api.md §3의 시도 제한·§6의 1번·§7, 02-data-model.md §5의 users 행·§6
++- 할 일: §3의 네 항목을 이미 만든 코드에 반영한다. 코드가 이미 맞으면 테스트만 더한다.
++  `lib/search.ts`(단어 수 제한 `MAX_TERMS`를 없앤다), `lib/rateLimit.ts`(키마다 실패 시각 목록, rolling 창, 거부는 5번째 실패 시각부터 15분, 성공해도 지우지 않는다 — `clear`를 없애고 로그인 성공 경로에서 부르지 않는다),
++  `repositories/users.ts`의 `lockActiveAdmins`와 `routes/admin.ts`(역할·상태 변경을 `withTx` 안에서 잠근 뒤 판정), `db/seed.ts`(ADMIN 값을 가입 규칙으로 검사).
++- 테스트: I-1.2·I-1.3·I-1.6·I-1.7 테스트 목록에 2026-10-25에 더한 항목(시드 7자 비밀번호, `rateLimit` 세 경우, 여섯 단어 검색, 동시 강등).
++- 완료 조건: typecheck, test 통과.
++
+ ### I-2 클라이언트 (화면 확인은 사람이 한다)
+ #### I-2.1 클라이언트 뼈대와 인증 화면
+ - 읽을 파일: 00-overview.md §2·§5, 04-screens.md §1~3·§4 LoginView/SignupView, 03-api.md §2~3
+@@ -117,3 +130,13 @@
+ - 할 일: `scripts/smoke.sh`(curl로 가입 → 로그인 → 글 작성 → 검색 → 삭제 → 검색에서 사라짐을 확인, `Origin` 헤더 포함, 실패하면 종료 코드 1),
+   `docs/coverage.md`(요구사항 ID | 구현 위치 | 테스트 이름 또는 수동 점검 항목 | 충족 여부), 그리고 `docs/DONE.md`(한 일, 테스트 결과, 남은 문제).
+ - 완료 조건: `npm run typecheck`, `npm test`, `bash scripts/smoke.sh`(운영 모드 서버 실행 중) 통과. `docs/coverage.md`에 요구사항 ID가 모두 있다.
++
++## 3. 기술서 정정 기록
++구현이 시작된 뒤 고친 곳이다. 이미 끝난 작업의 코드는 I-1.8에서 고친다.
++
++| 날짜 | 고친 곳 | 무엇 | 왜 | 반영 작업 |
++|---|---|---|---|---|
++| 2026-10-25 | 03-api.md §6 1번 | 검색어 단어를 5개로 자르지 않는다 | 여섯 단어로 검색하면 여섯 번째 단어가 없는 글도 나와 FR-SRCH-02(모두 들어 있는 글만)와 어긋난다 | I-1.8 |
++| 2026-10-25 | 03-api.md §3 시도 제한 | rolling 창, 거부는 5번째 실패 시각부터 15분, 성공해도 실패 기록을 지우지 않는다 | 고정 창은 창 경계에 걸친 "15분 안 5번"을 놓치고 거부 기간이 15분보다 짧아진다. 성공으로 지우면 사이에 성공을 끼운 5번 실패를 거부하지 못한다(FR-AUTH-05) | I-1.8 |
++| 2026-10-25 | 03-api.md §7, 02-data-model.md §5 | 역할·상태 변경에서 활성 관리자 행을 `FOR UPDATE`로 잠근 뒤 수를 판정한다 | 잠금 없이 세면 동시 강등으로 활성 관리자가 0명이 된다(FR-ADM-04) | I-1.7 또는 I-1.8 |
++| 2026-10-25 | 02-data-model.md §6 | 시드가 ADMIN 값에 가입 규칙을 적용한다 | 시드로 8자 미만 비밀번호의 관리자를 만들 수 있었다(FR-AUTH-01 규칙, FR-ADM-05) | I-1.8 |

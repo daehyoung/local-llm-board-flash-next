@@ -1,0 +1,106 @@
+diff --git a/docs/impl-spec/00-overview.md b/docs/impl-spec/00-overview.md
+index 9098c44..f315875 100644
+--- a/docs/impl-spec/00-overview.md
++++ b/docs/impl-spec/00-overview.md
+@@ -41,7 +41,7 @@ server/
+     app.ts              # createApp(pool, config): 미들웨어, 라우터, 에러 처리 (테스트에서도 사용)
+     config.ts           # 환경변수를 zod로 검증해 Config 객체로 반환
+     db/  pool.ts  tx.ts  migrate.ts  seed.ts  migrations/001_init.sql  migrations/002_attachments.sql
+-    lib/  errors.ts  password.ts  session.ts  markdown.ts  permissions.ts  rateLimit.ts  search.ts  attachments.ts
++    lib/  errors.ts  password.ts  session.ts  markdown.ts  permissions.ts  rateLimit.ts  search.ts  attachments.ts  reservedNames.ts
+     middleware/  auth.ts  origin.ts
+     repositories/  users.ts  sessions.ts  categories.ts  posts.ts  attachments.ts
+     routes/  auth.ts  categories.ts  posts.ts  admin.ts  attachments.ts
+@@ -87,6 +87,7 @@ client/
+ | `SESSION_TTL_DAYS` | `7` | |
+ | `ATTACHMENT_MAX_BYTES` | `10485760` | 첨부 파일 하나의 최대 크기(바이트). 기본 10MB (FR-ATT-03) |
+ | `ATTACHMENT_MAX_COUNT` | `5` | 글 하나의 최대 첨부 수. 기본 5 (FR-ATT-03) |
++| `RESERVED_ACCOUNT_NAMES` | `root,admin,administrator,system,dba,관리자,운영자,시스템` | 회원가입에서 막는 표시 이름·이메일 아이디(쉼표로 구분, FR-AUTH-06). 없으면 이 기본 목록, 빈 문자열이면 막지 않는다 |
+ | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | | `npm run seed`가 활성 관리자가 없을 때만 사용 (FR-ADM-05) |
+ 
+ ## 7. 테스트 DB 규칙
+diff --git a/docs/impl-spec/03-api.md b/docs/impl-spec/03-api.md
+index 10faf7c..8c09d7e 100644
+--- a/docs/impl-spec/03-api.md
++++ b/docs/impl-spec/03-api.md
+@@ -40,6 +40,12 @@ type AttachmentPolicy = { maxBytes: number; maxCount: number; extensions: string
+ | POST `/api/auth/logout` | 누구나 | — | 204, 세션 삭제, 쿠키 삭제 | — |
+ | GET `/api/auth/me` | 누구나 | — | 200 `User` | 401 |
+ 
++- 금지 이름(`lib/reservedNames.ts`, FR-AUTH-06 — 요구사항 1.2, 2026-10-26 추가): **회원가입에만** 적용한다. 시드(첫 관리자, FR-ADM-05)는 이 검사를 하지 않는다 — 그래서 `lib/fields.ts`(가입과 시드가 같이 쓰는 규칙)에 넣지 않는다.
++  - `normalizeName(s)` = `s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '').replace(/\p{N}+$/u, '')` — 대소문자를 무시하고(전각 문자도 반각으로), 글자·숫자가 아닌 것(공백·기호)을 빼고, 끝의 숫자를 뺀다.
++    `Admin`·`ad-min`·`admin01`·`ＡＤＭＩＮ`·`관리자 2` → 목록의 낱말과 같다. `badminton`·`administration`·`1admin` → 다르다.
++  - `config.reservedAccountNames: string[]`: 환경 변수 `RESERVED_ACCOUNT_NAMES`를 쉼표로 나눠 `normalizeName`한 값(빈 값은 뺀다). 환경 변수가 없으면 00-overview §6의 기본 목록, 빈 문자열이면 빈 목록이다.
++  - `isReservedName(value, list)` → `list.includes(normalizeName(value))`. 이메일은 마지막 `@` 앞부분을 검사한다.
++  - 순서: zod 형식 검사(400) → 금지 이름 검사(400, details path `displayName` `사용할 수 없는 표시 이름입니다.` / path `email` `사용할 수 없는 이메일 아이디입니다.` — 둘 다 걸리면 두 항목 모두) → 이메일 중복(409).
+ - 비밀번호(`lib/password.ts`, NFR-SEC-01): `crypto.scrypt`, 사용자별 16바이트 salt, N=16384 r=8 p=1, 64바이트.
+   저장 형식 `scrypt$16384$8$1$<salt base64>$<hash base64>`. 비교는 `timingSafeEqual`.
+ - 세션(`lib/session.ts`, NFR-SEC-02): 토큰 `crypto.randomBytes(32).toString('base64url')`, DB에는 SHA-256 hex, 만료 `SESSION_TTL_DAYS`(FR-AUTH-04).
+diff --git a/docs/impl-spec/05-plan.md b/docs/impl-spec/05-plan.md
+index a6c6f94..dbf57e3 100644
+--- a/docs/impl-spec/05-plan.md
++++ b/docs/impl-spec/05-plan.md
+@@ -7,13 +7,13 @@
+ ## 1. `docs/WBS-impl.md` 양식 (I-1.1에서 만든다)
+ ```markdown
+ # 게시판 구현 WBS (설계: docs/impl-spec/)
+-- 진척률: 0 / 19 (0%)
++- 진척률: 0 / 20 (0%)
+ - 최종 갱신: YYYY-MM-DD
+ 
+ | WBS | 작업 | 관련 요구사항 | 상태 | 시작일 | 완료일 | 검증 결과 | 비고 |
+ |---|---|---|---|---|---|---|---|
+ | I-1.1 | 서버 뼈대 | NFR-OPS-01 | 대기 | | | | |
+-| … (§2의 19개 작업을 같은 순서로. I-2.5는 I-2.2 바로 뒤, 그다음 I-4.1, 맨 뒤에 I-5.1~I-5.3) |
++| … (§2의 20개 작업을 같은 순서로. I-2.5는 I-2.2 바로 뒤, 그다음 I-4.1, I-5.1~I-5.3, 맨 뒤에 I-6.1) |
+ 
+ ## 작업 로그
+ | 날짜 | WBS | 한 일 | 커밋 |
+@@ -198,8 +198,21 @@
+   그다음 `docs/DONE.md`를 새로 쓴다. 앞 보고는 `docs/DONE-round1.md`(I-1.1~I-3.2)와 `docs/DONE-round2.md`(I-4.1)로 옮겨 두었다 — 그것을 가리키고 이번에 한 일, 테스트 결과, 남은 문제를 적는다.
+ - 완료 조건: `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e`, `bash scripts/smoke.sh`(운영 모드 서버 실행 중) 통과. `docs/coverage.md`에 FR-ATT-01~07이 있다. 끝나고 4000·5173 포트에 남은 서버가 없다. `docs/DONE.md`가 있다.
+ 
++### I-6 가입 금지 이름 (요구사항 1.2, 2026-10-26 추가, §3)
++#### I-6.1 가입 금지 이름과 완료 보고
++- 읽을 파일: `docs/requirements.md` §3.1 FR-AUTH-06, 03-api.md §3, 00-overview.md §6
++- 할 일: `lib/reservedNames.ts`(`normalizeName`, `isReservedName`), `config.ts`(`reservedAccountNames`), `server/.env.example`에 `RESERVED_ACCOUNT_NAMES`, `routes/auth.ts` 회원가입에 금지 이름 검사.
++  README의 환경 변수 표에 `RESERVED_ACCOUNT_NAMES`, `docs/coverage.md`에 FR-AUTH-06 행. 기존 테스트가 쓰는 표시 이름·이메일이 기본 목록에 걸리면 테스트 값을 바꾼다.
++  그다음 `docs/DONE.md`를 새로 쓴다. 앞 보고는 `docs/DONE-round1.md`(I-1.1~I-3.2), `docs/DONE-round2.md`(I-4.1), `docs/DONE-round3.md`(I-5.1~I-5.3)로 옮겨 두었다 — 그것을 가리키고 이번에 한 일과 테스트 결과를 적는다.
++- 테스트: `normalizeName` 단위(`Admin`·`ad-min`·`admin01`·`ＡＤＭＩＮ`·`관리자 2`는 목록 낱말과 같고 `badminton`·`administration`·`1admin`은 다르다) /
++  FR-AUTH-06 표시 이름 `Admin` 400(details path `displayName`) · 이메일 `admin@example.com` 400(path `email`) · 둘 다 걸리면 details 두 항목 · `badminton` 201 · 금지 이름이면 사용자가 만들어지지 않는다 /
++  FR-AUTH-06 설정: 환경 변수가 없으면 기본 목록 8개, `RESERVED_ACCOUNT_NAMES=foo`면 `admin` 201·`foo` 400, 빈 문자열이면 `admin` 201 /
++  FR-AUTH-06 시드는 `ADMIN_EMAIL=admin@…`, `ADMIN_NAME=관리자`로도 첫 관리자를 만든다(FR-ADM-05) /
++  e2e(`e2e/auth.spec.ts`) 가입 화면에서 표시 이름 `admin`이면 그 칸에 "사용할 수 없는 표시 이름입니다."가 보이고 가입되지 않는다.
++- 완료 조건: `npm run typecheck`, `npm test`, `npm run test:e2e` 통과. `docs/coverage.md`에 FR-AUTH-06이 있다. 끝나고 4000·5173 포트에 남은 서버가 없다. `docs/DONE.md`가 있다.
++
+ ## 3. 기술서 정정 기록
+-구현이 시작된 뒤 고친 곳이다. 이미 끝난 작업의 코드는 I-1.8에서 고친다(1차 완료 뒤의 정정은 I-4.1, 요구사항 1.1의 추가는 I-5.x).
++구현이 시작된 뒤 고친 곳이다. 이미 끝난 작업의 코드는 I-1.8에서 고친다(1차 완료 뒤의 정정은 I-4.1, 요구사항 1.1의 추가는 I-5.x, 1.2는 I-6.1).
+ 
+ | 날짜 | 고친 곳 | 무엇 | 왜 | 반영 작업 |
+ |---|---|---|---|---|
+@@ -210,3 +223,4 @@
+ | 2026-10-25 | 00-overview.md §2·§3·§5·§6·§8, 이 파일 I-2.3·I-2.4·I-2.5·I-3.2 | 화면 e2e(Playwright 1.63.0) 도입, 화면 작업 완료 조건에 e2e 통과 | 화면 작업에 판정 장치가 없어 manual-test 항목이 "미확인"으로 쌓였다(I-2.1만 20여 개). 대부분은 문구·DOM·URL·뷰포트로 판정할 수 있다 | I-2.5, I-2.3, I-2.4, I-3.2 |
+ | 2026-10-25 | 03-api.md §3 시도 제한·§5, 02-data-model.md §5, 이 파일 I-4.1 | 같은 키의 로그인을 키 단위로 직렬화한다. 글 수정·삭제·재분류는 글 행을 잠근 뒤 판정·저장하고, 저장 문에 `deleted_at IS NULL`을 넣는다 | 1차 완료 코드(e31127a)에서 실행으로 확인한 결함: 실패 4번 뒤 동시 20개가 모두 비밀번호 대조까지 갔다(FR-AUTH-05). 수정·삭제 동시 200번 중 112번 삭제된 글이 바뀌었고, 동시 두 번 삭제는 200번 모두 둘 다 204였다(FR-POST-06) | I-4.1 |
+ | 2026-10-26 | 요구사항 1.1(§3.7 FR-ATT-01~07, §4 두 행), 00-overview §2·§3·§6·§8, 01-permissions §3, 02-data-model §3.1·§4·§5, 03-api §1·§2·§9, 04-screens §1·§4·§5, 이 파일 I-5.1~I-5.3 | 글 첨부 파일(올리기·내려받기)을 더한다. 파일은 DB(`bytea`)에 두고, 올리기 본문은 `express.raw`로 받고, 내려받기는 항상 `attachment`·`application/octet-stream`·`nosniff`다. 편집기는 capture 단계에서 모든 파일을 막는다 | 사용자 요청(2026-10-26). 사용자가 정한 것: 한도는 설정으로(기본 10MB·5개), 허용 목록(문서·이미지·압축), 내려받기만(본문에 넣지 않음), 추가·삭제는 소유자만(글 수정과 같은 규칙). 설계에서 고른 것: DB 저장(고아 파일·경로 처리가 없고 글 잠금과 같은 트랜잭션에 묶인다), `express.raw`(multipart 라이브러리 없이 한 요청에 파일 하나), 첨부 변경은 수정일을 바꾸지 않는다(작성 화면에서 함께 올린 파일이 새 글에 수정일을 찍지 않게), 편집기 파일 막기(라이브러리는 이미지 파일만 훅으로 보낸다) | I-5.1, I-5.2, I-5.3 |
++| 2026-10-26 | 요구사항 1.2(FR-AUTH-06), 00-overview §3·§6, 03-api §3, 이 파일 I-6.1 | 회원가입에서 금지 이름을 막는다(표시 이름·이메일 아이디, 정리한 뒤 같으면 거부, 목록은 `RESERVED_ACCOUNT_NAMES`) | 사용자 요청(2026-10-26). 사용자가 정한 것: 두 칸 모두, 대소문자·공백·기호·끝 숫자를 뺀 뒤 같으면 거부, 기본 목록 root, admin, administrator, system, dba, 관리자, 운영자, 시스템, 회원가입만(첫 관리자 시드는 제외). 설계에서 고른 것: `lib/fields.ts`가 아니라 회원가입 라우트에서 검사한다(시드와 같이 쓰는 규칙이라 넣으면 시드도 막힌다), NFKC로 전각 문자를 맞춘다 | I-6.1 |
+diff --git a/docs/requirements.md b/docs/requirements.md
+index 02cb2d8..3ee2dea 100644
+--- a/docs/requirements.md
++++ b/docs/requirements.md
+@@ -4,6 +4,7 @@
+ |---|---|---|
+ | 1.0 | 2026-10-22 | 요구사항만 정의한다. 유스케이스, WBS, 설계, 구현은 에이전트가 작성한다. |
+ | 1.1 | 2026-10-26 | 글 첨부 파일(올리기·내려받기)을 더했다: §1.2 범위, §2, §3.7 FR-ATT-01~07, §4 두 행과 마지막 줄, NFR-SEC-04 |
++| 1.2 | 2026-10-26 | 회원가입에서 금지 이름(root, admin 등)을 막는다: FR-AUTH-06 |
+ 
+ ## 1. 개요
+ 
+@@ -50,6 +51,7 @@
+ | FR-AUTH-03 | 로그아웃한다 | 필수 | 로그아웃하면 서버에서도 그 로그인 상태가 무효가 된다 |
+ | FR-AUTH-04 | 로그인 상태를 유지한다 | 필수 | 브라우저를 닫았다 다시 열어도 7일 동안 로그인 상태가 유지된다 |
+ | FR-AUTH-05 | 로그인 시도를 제한한다 | 필수 | 같은 접속지에서 같은 이메일로 15분 안에 5번 실패하면 15분 동안 로그인을 거부한다 |
++| FR-AUTH-06 | 회원가입에서 금지 이름을 막는다 | 필수 | 표시 이름이나 이메일 아이디(@ 앞부분)가 금지 목록의 낱말과 같으면 거부하고, 어느 항목이 왜 틀렸는지 알린다. 비교는 대소문자를 무시하고 공백·기호와 끝의 숫자를 뺀 뒤 한다(Admin, ad-min, admin01은 거부하고 badminton은 허용한다). 목록은 설정(환경 변수)으로 바꿀 수 있고 기본값은 root, admin, administrator, system, dba, 관리자, 운영자, 시스템이다. 설치 때 만드는 첫 관리자(FR-ADM-05)에는 적용하지 않는다 |
+ 
+ ### 3.2 권한 (PERM)
+ | ID | 요구사항 | 우선순위 | 수용 기준 |

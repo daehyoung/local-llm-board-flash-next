@@ -1,0 +1,130 @@
+diff --git a/docs/impl-spec/00-overview.md b/docs/impl-spec/00-overview.md
+index 620c1f2..9847b99 100644
+--- a/docs/impl-spec/00-overview.md
++++ b/docs/impl-spec/00-overview.md
+@@ -26,11 +26,14 @@
+ | 테스트 | `vitest` 3, `supertest` 7 | |
+ | 클라이언트 | Vue 3.5, Vite 6, Vuetify 3, Pinia 3, vue-router 4, axios 1, `@mdi/font` | `vite-plugin-vuetify` 자동 import |
+ | 편집기 | `@toast-ui/editor` 3.2.2, `dompurify` 3 | WYSIWYG ↔ Markdown 전환 |
++| E2E 테스트 | `@playwright/test` 1.63.0 (Chromium) | 루트 devDependency. 브라우저는 에이전트 컨테이너 이미지에 들어 있다(`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`). **버전을 이미지와 같게 고정한다**(`^` 없이) |
+ 
+ ## 3. 디렉터리 구조
+ ```
+ package.json            # npm workspaces: ["server", "client"]
+ .nvmrc  .gitignore  README.md  AGENTS.md
++playwright.config.ts    # e2e 설정(§8)
++e2e/                    # 화면 e2e 테스트: global-setup.ts  helpers.ts  *.spec.ts
+ server/
+   package.json  tsconfig.json  vitest.config.ts  .env.example
+   src/
+@@ -66,6 +69,7 @@ client/
+ | `npm run dev:client` | `npm run dev -w client` → `vite` (포트 5173, `/api`를 4000으로 프록시) |
+ | `npm run typecheck` | `npm run typecheck --workspaces --if-present` (서버 `tsc --noEmit`, 클라이언트 `vue-tsc --noEmit`) |
+ | `npm test` | `npm test --workspaces --if-present` (서버 `vitest run`, 클라이언트 `vitest run --passWithNoTests`) |
++| `npm run test:e2e` | `playwright test` — 서버(4000)·클라이언트(5173)를 webServer로 띄우고 끝나면 끈다. e2e DB를 쓴다(§8) |
+ | `npm run migrate` / `npm run seed` | DB 마이그레이션 / 첫 관리자·기본 카테고리 생성 |
+ | `npm run build` | 클라이언트 `vite build` → `client/dist` |
+ | `npm start` | `NODE_ENV=production tsx src/index.ts` — API와 `client/dist`를 함께 서비스 |
+@@ -78,6 +82,7 @@ client/
+ | `PORT` | `4000` | |
+ | `PGHOST` `PGPORT` `PGUSER` `PGPASSWORD` `PGDATABASE` | (실행 환경에 이미 있음) | `pg`가 그대로 읽는다. `.env.example`에는 이름만 적고 값은 비운다 |
+ | `TEST_PGDATABASE` | `board_test` | 테스트용 DB 이름. 없으면 테스트가 만든다 |
++| `E2E_PGDATABASE` | `board_e2e` | e2e용 DB 이름. 없으면 e2e global-setup이 만든다 |
+ | `APP_ORIGIN` | `http://localhost:5173` | 변경 요청의 Origin 검사 기준. `npm start`로 운영할 때는 `http://localhost:4000` |
+ | `SESSION_TTL_DAYS` | `7` | |
+ | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | | `npm run seed`가 활성 관리자가 없을 때만 사용 (FR-ADM-05) |
+@@ -91,3 +96,20 @@ client/
+   `createApp(pool, testConfig)`과 사용자 생성 함수(`createUser({role, status})`, `loginAs(user)` → supertest agent)를 돌려준다.
+   각 테스트 파일은 `beforeAll`에서 만들고 `afterAll`에서 `pool.end()` 한다.
+ - 개발용 DB(`board`)는 테스트가 건드리지 않는다.
++
++## 8. E2E 테스트 규칙 (Playwright, 2026-10-25 추가 — 05-plan §3)
++화면에서 확인할 것은 **사람이 보기 전에 e2e로 판정한다.** e2e로 판정할 수 없는 것(색·여백 같은 보이는 모양)만 `docs/manual-test.md`에 남긴다.
++- `playwright.config.ts`(루트): `testDir: 'e2e'`, `workers: 1`(DB 하나를 같이 쓴다), `retries: 0`,
++  `use: { baseURL: 'http://localhost:5173', trace: 'retain-on-failure', screenshot: 'only-on-failure' }`.
++  projects: `desktop`(1280×800)와 `narrow`(360×740). `narrow`는 제목에 `@narrow`가 붙은 테스트만 돌린다(`grep: /@narrow/`). desktop은 `grepInvert: /@narrow/`.
++- `webServer`는 두 개다. `npm run dev:server`(env `PGDATABASE`=e2e DB, `url: http://localhost:4000/api/health`)와 `npm run dev:client`(`url: http://localhost:5173`).
++  `reuseExistingServer: false` — 포트가 이미 쓰이고 있으면 실패한다(남은 서버를 찾는 신호다). 테스트가 끝나면 Playwright가 둘 다 끈다.
++- `e2e/global-setup.ts`: `postgres` DB에 접속해 e2e DB가 없으면 만든다 → `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` → 마이그레이션 →
++  테스트 사용자(관리자 1, 회원 2, 비활성 1)와 기본 카테고리를 저장소 함수로 만든다. 개발 DB와 vitest 테스트 DB는 건드리지 않는다.
++- `e2e/helpers.ts`: `login(page, user)`, 사용자·글 준비 함수. 로그인 시도 제한(서버 메모리)이 다른 테스트에 걸리지 않게 테스트마다 다른 이메일을 쓴다.
++- 선택자는 역할과 문구로 찾는다(`getByRole`, `getByLabel`, `getByText`). `waitForTimeout` 같은 고정 대기를 쓰지 않는다. 시간이 걸리는 것(알림 4초)은 `page.clock`으로 다룬다.
++- 브라우저 대화상자: `window.confirm`은 `page.on('dialog')`, 탭 닫기 경고는 `page.close({ runBeforeUnload: true })` 뒤 `dialog.type() === 'beforeunload'`로 판정한다.
++- 360px 가로 넘침(NFR-UX-02): `document.documentElement.scrollWidth <= clientWidth`로 판정한다.
++- 테스트 이름에 요구사항 ID나 manual-test 항목 이름을 넣는다. 예: `test('FR-AUTH-02 로그인 실패 문구는 원인을 구분하지 않는다', ...)`
++- `.gitignore`에 `test-results/`, `playwright-report/`를 넣는다. 실패하면 트레이스와 스크린샷이 `test-results/`에 남는다(사람이 볼 수 있다).
++- e2e는 `npm test`와 따로 돌린다. 이 PC의 다른 프로그램이 쓰는 포트(§5)는 쓰지 않는다.
+diff --git a/docs/impl-spec/05-plan.md b/docs/impl-spec/05-plan.md
+index 4b9ce7e..e0dc6c1 100644
+--- a/docs/impl-spec/05-plan.md
++++ b/docs/impl-spec/05-plan.md
+@@ -7,13 +7,13 @@
+ ## 1. `docs/WBS-impl.md` 양식 (I-1.1에서 만든다)
+ ```markdown
+ # 게시판 구현 WBS (설계: docs/impl-spec/)
+-- 진척률: 0 / 14 (0%)
++- 진척률: 0 / 15 (0%)
+ - 최종 갱신: YYYY-MM-DD
+ 
+ | WBS | 작업 | 관련 요구사항 | 상태 | 시작일 | 완료일 | 검증 결과 | 비고 |
+ |---|---|---|---|---|---|---|---|
+ | I-1.1 | 서버 뼈대 | NFR-OPS-01 | 대기 | | | | |
+-| … (§2의 14개 작업을 같은 순서로) |
++| … (§2의 15개 작업을 같은 순서로. I-2.5는 I-2.2 바로 뒤) |
+ 
+ ## 작업 로그
+ | 날짜 | WBS | 한 일 | 커밋 |
+@@ -21,7 +21,7 @@
+ ```
+ - 상태는 `대기`, `진행`, `완료`, `보류` 중 하나다. 날짜는 `date +%F`.
+ - 검증 결과에는 실제로 실행한 명령의 결과만 적는다. 예: `typecheck 통과, test 31/31 통과`.
+-- 화면 작업(I-2.x)은 사람이 브라우저로 확인할 항목을 `docs/manual-test.md`에 추가한다.
++- 화면 작업(I-2.x)은 확인 항목을 e2e 테스트로 쓴다(00-overview §8). e2e로 판정할 수 없는 항목(보이는 모양)만 `docs/manual-test.md`에 추가한다.
+ 
+ ## 2. 작업 목록
+ 
+@@ -109,15 +109,28 @@
+ - 테스트(`client/src/utils/highlight.test.ts`): 대소문자 무시 / 여러 단어 / 정규식 특수문자 / 일치 없음.
+ - 완료 조건: typecheck, test, build 통과.
+ 
++#### I-2.5 화면 e2e 자동화 (2026-10-25 추가 — I-2.2 다음, I-2.3 앞에 한다)
++- 읽을 파일: 00-overview.md §2·§5~§8, `docs/manual-test.md`, 04-screens.md §2~§4(앱바·로그인·가입·목록·검색·상세)
++- 할 일: 루트 devDependency `@playwright/test@1.63.0`(버전 고정), 루트 `playwright.config.ts`, `e2e/global-setup.ts`, `e2e/helpers.ts`, 루트 script `test:e2e`, `.gitignore`.
++  `docs/manual-test.md`의 I-2.1·I-2.2 항목을 e2e로 옮긴다. 옮긴 항목의 "확인" 열에는 `자동: <테스트 이름>`을 적고, 보이는 모양으로만 판단할 항목만 사람에게 남긴다.
++- 테스트(`e2e/auth.spec.ts`, `e2e/list.spec.ts` 등): manual-test의 I-2.1·I-2.2 항목 중 문구·DOM·URL·뷰포트로 판정할 수 있는 것 전부.
++  역할별 앱바, 로그인 실패 문구가 같음, 비활성 계정 문구, 시도 제한 문구, 가입 오류 필드, 로그인 뒤 원래 경로, 라우터 가드, 로그아웃 뒤 뒤로 가기, 두 컨텍스트 중 한쪽 로그아웃 → 다른 쪽 401 처리, 404 화면, 960px 미만 카테고리 영역 접힘,
++  목록 20개·페이지, 검색 조건이 URL에 남고 뒤로 가기로 같은 결과(FR-SRCH-07), 발췌·강조(FR-SRCH-06), 상세의 수정일 표시 조건, 권한별 버튼(FR-PERM-06), `@narrow` 360px 가로 넘침(목록·상세·로그인).
++- 완료 조건: typecheck, `npm test`, `npm run test:e2e` 통과. 끝난 뒤 4000·5173 포트에 남은 서버가 없다(`ss -ltn`).
++
+ #### I-2.3 작성·수정 화면
+ - 읽을 파일: 04-screens.md §4 PostEditView·§5 MarkdownEditor
+ - 할 일: `MarkdownEditor.vue`, `PostEditView.vue`, 이탈 경고(FR-POST-08).
+-- 완료 조건: typecheck, build 통과. `grep -rn "v-html" client/src` 결과가 없다. `grep -rn "usageStatistics: false" client/src`가 두 곳(Editor, Viewer).
++- e2e(`e2e/edit.spec.ts`, 00-overview §8): FR-POST-08 저장하지 않고 다른 화면으로 이동하면 확인 대화상자, 탭 닫기는 `beforeunload` / 저장하면 경고 없음 /
++  FR-POST-09 이미지 파일 붙여 넣기·끌어 놓기(`DataTransfer`로 파일 항목을 담아 보낸다) → "이미지 업로드는 지원하지 않습니다", 본문 그대로 / 외부 이미지 링크는 저장 /
++  FR-POST-03 쓰기 권한이 있는 카테고리만 선택지에 / FR-POST-07 제목 201자 오류 표시 / NFR-SEC-04 본문의 `<script>`가 실행되지 않는다(`window` 표지 값으로 판정) / `@narrow` 편집 화면 가로 넘침.
++- 완료 조건: typecheck, build, `npm run test:e2e` 통과. `grep -rn "v-html" client/src` 결과가 없다. `grep -rn "usageStatistics: false" client/src`가 두 곳(Editor, Viewer).
+ 
+ #### I-2.4 관리자 화면
+ - 읽을 파일: 04-screens.md §4 CategoryAdminView/UserAdminView, 03-api.md §4·§7
+ - 할 일: 두 관리자 화면과 `api/admin.ts`.
+-- 완료 조건: typecheck, build 통과.
++- e2e(`e2e/admin.spec.ts`, 00-overview §8): 카테고리 추가·이름 바꾸기·위로/아래로 순서·삭제 409 → 일괄 이동 대화상자 / 회원 검색, 역할·상태 바꾸기, 409면 값이 되돌아간다 / 회원은 관리 화면에 못 들어간다 / `@narrow` 관리 화면 가로 넘침.
++- 완료 조건: typecheck, build, `npm run test:e2e` 통과.
+ 
+ ### I-3 통합
+ #### I-3.1 운영 모드와 README
+@@ -129,7 +142,7 @@
+ - 읽을 파일: `docs/requirements.md`, `docs/manual-test.md`
+ - 할 일: `scripts/smoke.sh`(curl로 가입 → 로그인 → 글 작성 → 검색 → 삭제 → 검색에서 사라짐을 확인, `Origin` 헤더 포함, 실패하면 종료 코드 1),
+   `docs/coverage.md`(요구사항 ID | 구현 위치 | 테스트 이름 또는 수동 점검 항목 | 충족 여부), 그리고 `docs/DONE.md`(한 일, 테스트 결과, 남은 문제).
+-- 완료 조건: `npm run typecheck`, `npm test`, `bash scripts/smoke.sh`(운영 모드 서버 실행 중) 통과. `docs/coverage.md`에 요구사항 ID가 모두 있다.
++- 완료 조건: `npm run typecheck`, `npm test`, `npm run test:e2e`, `bash scripts/smoke.sh`(운영 모드 서버 실행 중) 통과. `docs/coverage.md`에 요구사항 ID가 모두 있다.
+ 
+ ## 3. 기술서 정정 기록
+ 구현이 시작된 뒤 고친 곳이다. 이미 끝난 작업의 코드는 I-1.8에서 고친다.
+@@ -140,3 +153,4 @@
+ | 2026-10-25 | 03-api.md §3 시도 제한 | rolling 창, 거부는 5번째 실패 시각부터 15분, 성공해도 실패 기록을 지우지 않는다 | 고정 창은 창 경계에 걸친 "15분 안 5번"을 놓치고 거부 기간이 15분보다 짧아진다. 성공으로 지우면 사이에 성공을 끼운 5번 실패를 거부하지 못한다(FR-AUTH-05) | I-1.8 |
+ | 2026-10-25 | 03-api.md §7, 02-data-model.md §5 | 역할·상태 변경에서 활성 관리자 행을 `FOR UPDATE`로 잠근 뒤 수를 판정한다 | 잠금 없이 세면 동시 강등으로 활성 관리자가 0명이 된다(FR-ADM-04) | I-1.7 또는 I-1.8 |
+ | 2026-10-25 | 02-data-model.md §6 | 시드가 ADMIN 값에 가입 규칙을 적용한다 | 시드로 8자 미만 비밀번호의 관리자를 만들 수 있었다(FR-AUTH-01 규칙, FR-ADM-05) | I-1.8 |
++| 2026-10-25 | 00-overview.md §2·§3·§5·§6·§8, 이 파일 I-2.3·I-2.4·I-2.5·I-3.2 | 화면 e2e(Playwright 1.63.0) 도입, 화면 작업 완료 조건에 e2e 통과 | 화면 작업에 판정 장치가 없어 manual-test 항목이 "미확인"으로 쌓였다(I-2.1만 20여 개). 대부분은 문구·DOM·URL·뷰포트로 판정할 수 있다 | I-2.5, I-2.3, I-2.4, I-3.2 |
