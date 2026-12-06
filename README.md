@@ -10,7 +10,10 @@
 | [`inputs/`](inputs/) | **Claude** (모델에게 준 입력) | 요구사항, 유스케이스 작성 지침과 예시 하나, 에이전트 규칙, 작업 지시서, 구현 기술서, 구현 도중 넣은 변경(라운드 패치). 자세한 것은 [`inputs/README.md`](inputs/README.md) |
 | [`model-output/`](model-output/) | **모델** | 게시판 코드(`server/`, `client/`, `e2e/`), 설정 파일, 모델이 쓴 문서(유스케이스, 설계, 작업 기록, 결정 기록), 모델이 쓴 [README](model-output/README.md). 입력 파일 자리(`AGENTS.md`, `docs/requirements.md`, `docs/impl-spec/` 등)는 `inputs/` 를 가리키는 심볼릭 링크다 |
 | [`screenshots/`](screenshots/) | **Claude** (공개할 때) | 화면 캡처. 화면 속 회원과 글은 Claude 가 지어 넣은 예시 데이터다(회원은 모두 `@example.com`) |
+| [`claude-tools/`](claude-tools/) | **Claude** (공개할 때) | 스크린샷을 만든 스크립트 두 개. 자세한 것은 [`claude-tools/README.md`](claude-tools/README.md) |
 | 이 `README.md` | **Claude** | 이 설명 |
+
+`model-output/` 안의 스크립트와 도구(`tools/` 12개, `scripts/smoke.sh`, `e2e/`)는 모두 모델이 썼다. Claude 가 쓴 스크립트는 `claude-tools/` 에만 있다.
 
 `model-output/` 안은 두 판의 모델이 썼다.
 
@@ -61,10 +64,11 @@
 ## 실행
 
 `model-output/` 에서 모델이 쓴 [README](model-output/README.md) 대로 한다(Node.js 22, PostgreSQL 17).
+`model-output/tools/verify-trace.sh` 는 설계 단계에 모델이 쓴 검사 도구라, 구현 도중 추가된 요구사항(FR-ATT-07, FR-AUTH-06)을 몰라 지금 상태에서는 실패한다. 공개 전 원래 저장소에서도 같게 실패한다.
 심볼릭 링크를 쓰므로 Windows 에서는 `git config core.symlinks true` 로 받아야 문서 링크가 살아 있다(앱 실행에는 필요 없다).
 
 ## 공개하면서 바꾼 것
 
 - 커밋 이력은 싣지 않았다. 원래 저장소의 커밋 작성자로 파일마다 누가 썼는지 가렸다.
 - 모델 저장소의 파일 배치를 `inputs/` 와 `model-output/` 로 나누고, 입력 파일 자리에 심볼릭 링크를 두었다.
-- `docs/decisions.md` 한 줄의 개인 홈 경로를 바꿨다. README(이 파일)와 `inputs/README.md`, `screenshots/` 를 더했다.
+- `docs/decisions.md` 한 줄의 개인 홈 경로를 바꿨다. README(이 파일)와 `inputs/README.md`, `screenshots/`, `claude-tools/` 를 더했다.
