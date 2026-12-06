@@ -1,0 +1,13 @@
+# 확인 전용 harness가 쓰는 작업 공간(확인 값 생성기). 산출물이 아니다.
+.tmp-check/
+install.settings.json
+
+# 구현 단계(I-1.1): 설치 산출물과 비밀값
+node_modules/
+dist/
+coverage/
+.env
+
+# 화면 e2e(00-overview §8): 실패한 트레이스·스크린샷과 HTML 보고서
+test-results/
+playwright-report/

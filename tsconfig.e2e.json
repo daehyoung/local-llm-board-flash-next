@@ -1,0 +1,22 @@
+{
+  "//": "e2e 폴더와 playwright.config.ts의 타입 검사(00-overview §3의 e2e/는 워크스페이스가 아니다). 서버 코드를 import하므로 server/tsconfig.json과 같은 기준으로 검사한다.",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "verbatimModuleSyntax": true,
+    "resolveJsonModule": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["playwright.config.ts", "e2e/**/*.ts"]
+}

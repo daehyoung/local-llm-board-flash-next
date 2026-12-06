@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      // @toast-ui/editor 3.2.3은 `package.json`의 `exports`에 `types` 조건이 없다. 같은 패키지의 `types` 필드는
+      // `exports`가 있으면 읽히지 않아 타입만 그 파일으로 데려온다(런타임은 vite가 `exports`의 ES 모듈을 쓴다).
+      "@toast-ui/editor": ["../node_modules/@toast-ui/editor/types/index.d.ts"]
+    },
+    "jsx": "preserve",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "verbatimModuleSyntax": true,
+    "resolveJsonModule": true,
+    "useDefineForClassFields": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["env.d.ts", "vite.config.ts", "src/**/*.ts", "src/**/*.vue", "src/**/*.d.ts"]
+}
